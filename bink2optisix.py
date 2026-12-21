@@ -94,6 +94,15 @@ ENVIRONMENT = [
     ("DisableRayTracing", "LARP_RT", "off", ON),
     ("TextureReduction", "LARP_MIP_BIAS", "3", (3, 3)),
     ("TextureReduction", "LARP_MIP_BIAS", "6", (4, 255)),
+    # VODKA's fill light, off unless its launcher sets it (crates/larp-gpu/src/ambient.rs). 1 = the values of its
+    # ambient-live.txt. 2 = the neutral fill not bounded by the scene's own light, so darkness gets it whole.
+    ("Fullbright", "LARP_AMBIENT", "6", ON),
+    ("Fullbright", "LARP_AMBIENT_NIGHT", "0.9", ON),
+    ("Fullbright", "LARP_PROBE_NEUTRAL", "2", ON),
+    # The most light the air scatters, as a multiple of the light around. VODKA applies it with LARP_AMBIENT on.
+    ("DisableAirGlow", "LARP_AMBIENT_AIR", "0.05", ON),
+    ("Fullbright", "LARP_AMBIENT_SCENE", "6", (1, 1)),
+    ("Fullbright", "LARP_AMBIENT_SCENE", "0", (2, 255)),
 ]
 
 # (ini key, RVA, expected, written, (lowest, highest) ini value that applies it)
@@ -103,7 +112,8 @@ PATCHES = [(*switch, ON) for switch in SWITCHES]
 # `call 0x45F460 / mov rax, [0xA02CF00] / vmovaps xmm7, xmm0` (that setting, clamped to >= 1 in
 # some modes) becomes `vmovss xmm7, [one of the game's constants] / mov rax, [0xA02CF00] / nop`.
 LOD_RVA, LOD_INSN = 0x3E573E6, "e8758060fc488b050e5b1d06c5f828f8"
-LOD_CONSTS = {1: (0.25, 0x6159CA4), 2: (0.1, 0x5FC7020), 3: (0.05, 0x6159B18)}    # by LODReduction
+LOD_CONSTS = {1: (0.25, 0x6159CA4), 2: (0.1, 0x5FC7020), 3: (0.05, 0x6159B18),
+              4: (0.02, 0x614F7D0), 5: (0.5, 0x5FC6EDC), 6: (0.75, 0x6159B04)}    # by LODReduction
 
 
 def lod_write(constant_rva):
@@ -175,6 +185,99 @@ PATCHES += [
      "488b4c24680fb6892701000083e10331c00fabc8488b4c2470668901e90701000090", ON),
 ]
 
+# The game's own quality settings. 0x22434A0 copies its graphics block (rsi; VODKA's `advancedGraphics`
+# offsets minus 0x450) to the globals the renderer reads, at start and at every settings change. Each
+# load from the block becomes a load of the chosen value, so it also wins over VODKA's own setting.
+ZERO_EAX, ZERO_ECX = "31c00f1f4000", "31c90f1f4000"
+PATCHES += [
+    ("DisableGrassShadows", 0x22436F4, "8b8e54010000", ZERO_ECX, ON),
+    ("TreeReduction", 0x22436FF, "8b8e78010000", ZERO_ECX, ON),    # tree_quality, given to two functions
+    ("TreeReduction", 0x2243715, "8b8e78010000", ZERO_ECX, ON),
+    ("TreeReduction", 0x22436E9, "8a8e7c010000", ZERO_ECX, ON),    # tree_tessellation_enabled
+    ("TessellationReduction", 0x2243738, "8b8e80000000", ZERO_ECX, ON),
+    ("DecalReduction", 0x2243639, "8b86b0000000", ZERO_EAX, ON),   # below 2, decals lose a x1.5 distance
+]
+# Whole passes. 0x137470 schedules the frame's g-buffer passes and leaves out those with nothing to draw;
+# these take that way out always. The lists are emptied elsewhere (0x42AE30), so nothing piles up.
+# Only the g-buffer: shadows and collisions stay. VODKA names the passes (76 trees, 77 grass).
+PATCHES += [
+    ("DisableTrees", 0x1374FB, "0f8435020000", "e91d00000090", ON),    # jmp 0x13751D, after the tree pass
+    ("DisableGrass", 0x137543, "741f", "eb1f", ON),                    # jmp 0x137564, after the grass pass
+]
+# Render phases: each is an object whose virtual method adds its work to the frame with 0x4FF02E0 and does
+# nothing else. Returning at once leaves the phase out, on the CPU too; its texture keeps what it had.
+PATCHES += [
+    ("DisableMirrors", 0x329B6F0, "4883ec28", "c3", ON),          # phase 43, mirror reflection
+    ("DisableTrails", 0x200F6C0, "4883ec28", "c3", ON),           # phase 44, trail map
+    ("DisableReflectionMap", 0x798ED0, "564883ec30", "c3", ON),   # phase 18, the surroundings that shiny things reflect
+]
+# Local lights (lamps, cars, interiors). 0x16C8260 hands them to the lighting pass: `call 0x355D470` lists the
+# visible ones and returns how many. It returns 0 instead, which the function already handles.
+PATCHES.append(("DisableLocalLights", 0x16C84DA, "e8914fe901", "31c00f1f00", ON))
+# small_cull_threshold (1 in the game's data): objects under this size on screen are not drawn.
+CULL_RVA, CULL_INSN, CULL_CONSTS = 0x2243651, "c5fa10860c010000", {1: (2.0, 0x5FC2B38), 2: (4.0, 0x5FC6F88)}
+# vehicle_lod_bias: 0x5518790 multiplies every vehicle LOD distance by 1 + bias.
+VEHICLE_RVA, VEHICLE_INSN = 0x2243720, "c5fa108684010000"
+VEHICLE_CONSTS = {1: (-0.5, 0x5FC6F08), 2: (-0.75, 0x615D78C), 3: (-0.9, 0x615D180)}
+
+
+def rip_load(rva, at):
+    """`vmovss xmm0, [rip+disp32]` at `rva`, reading the constant at `at`."""
+    return (b"\xc5\xfa\x10\x05" + struct.pack("<i", at - (rva + 8))).hex()
+
+
+PATCHES += [("SmallObjectReduction", CULL_RVA, CULL_INSN, rip_load(CULL_RVA, at), (n, n))
+            for n, (_, at) in CULL_CONSTS.items()]
+PATCHES += [("VehicleLODReduction", VEHICLE_RVA, VEHICLE_INSN, rip_load(VEHICLE_RVA, at), (n, n))
+            for n, (_, at) in VEHICLE_CONSTS.items()]
+
+# View distance. 0x1BCD9B0(camera frame) sets the frame's far clip (+0x58) from the time cycle's far_clip
+# (0xAB4A204, 1500 by default) unless the frame has its own (flag 2 of +0xA4) or that is not above 0. Same
+# function and choices here, in the same 64 bytes with its padding, ending in a `vminss` with the limit.
+FAR_RVA, FAR_CONSTS = 0x1BCD9B0, {
+    1: (1000, 0x6159C28), 2: (750, 0x615F040), 3: (500, 0x615A2D4),
+    4: (300, 0x6159E20), 5: (200, 0x6159FE4), 6: (150, 0x615A7EC),
+    7: (100, 0x6159C58), 8: (50, 0x6159C64), 9: (25, 0x615A7F8)}    # by ViewDistanceReduction, in metres
+FAR_INSN = ("c5fa10054cc8f708c5f057c9c5f82ec176120fb781a400000083e0027506c5fa114158c3c5fa104158"
+            "c5f82ec177efc5fa10059dd65804ebe5cccccccccccccc")
+
+
+def far_write(limit):
+    return ("c5fa10054cc8f708 c5f057c9 c5f82ec1 7609"      # xmm0 = far_clip / xmm1 = 0 / not above 0: frame's
+            "f681a400000002 7413"                          # test byte [rcx+0xA4], 2 / je limit
+            "c5fa104158 c5f82ec1 7708"                     # frame's: xmm0 = [rcx+0x58] / above 0: limit
+            "c5fa1005" + struct.pack("<i", 0x615B084 - (FAR_RVA + 46)).hex() +     # the game's fallback
+            "c5fa5d05" + struct.pack("<i", limit - (FAR_RVA + 54)).hex() +         # limit: vminss
+            "c5fa114158 c3").replace(" ", "")
+
+
+PATCHES += [("ViewDistanceReduction", FAR_RVA, FAR_INSN, far_write(at), (n, n)) for n, (_, at) in FAR_CONSTS.items()]
+
+# Sun and moon. 0x52A9590 and 0xBB6AD0 make the frame's directional light: colour, and the time cycle's
+# light_dir_mult (0xAB48D4C, 14.75 by default) as its strength. Both read a constant for the strength instead.
+# Not 0: nothing says every reader takes a light with no strength.
+SUN_CONSTS = {1: (2.0, 0x5FC2B38), 2: (0.01, 0x6159EF4)}    # by SunReduction
+SUN_SITES = [(0x52A95F7, "c5fa59054df78905"), (0xBB6B1C, "c5fa100d2822f909")]
+PATCHES += [("SunReduction", rva, insn, repoint(rva, insn, at), (n, n))
+            for n, (_, at) in SUN_CONSTS.items() for rva, insn in SUN_SITES]
+
+# Population. The final `ret` of each density getter (VODKA's crowd_density / traffic_density hooks) and the
+# padding after it become `vmulss xmm0, xmm0, [constant] / ret`. The entry stays as it is: VODKA hooks it,
+# and its scale multiplies with this one. A percentage, rounded up like RenderScale; over 75 = original.
+DENSITY_RET = "c3" + "cc" * 8
+DENSITY_SITES = [("CrowdDensity", 0x4ED4F10), ("CrowdDensity", 0xE9F50),    # ambient, scenario
+                 ("TrafficDensity", 0x513F350)]                             # road
+# The parked getter has padding for a jump only: it goes to the road getter's new tail (or its plain `ret`).
+PARKED_RVA, ROAD_TAIL = 0x4F566C8, 0x513F350
+PATCHES.append(("TrafficDensity", PARKED_RVA, "c3cccccccc",
+                "e9" + struct.pack("<i", ROAD_TAIL - (PARKED_RVA + 5)).hex(), (1, 75)))
+DENSITY_CONSTS = {10: (0.1, 0x5FC7020), 25: (0.25, 0x6159CA4), 50: (0.5, 0x5FC6EDC), 75: (0.75, 0x6159B04)}
+below = 0
+for percent, (_, at) in DENSITY_CONSTS.items():
+    PATCHES += [(key, rva, DENSITY_RET, "c5fa5905" + struct.pack("<i", at - (rva + 8)).hex() + "c3",
+                 (below + 1, percent)) for key, rva in DENSITY_SITES]
+    below = percent
+
 DISK_INI = """
 [Disk]
 ; para discos HDD.
@@ -200,6 +303,19 @@ DisableWorldContactShadows=1
 DisablePedContactShadows=1
 ; sombras de luces locales (faroles, autos, interiores)
 DisableLocalLightShadows=1
+; sin probar: sombras del pasto
+DisableGrassShadows=0
+
+[Lighting]
+; sin probar: 1 = rellena las sombras y los interiores oscuros, 2 = brillo parejo en todos lados (fullbright)
+; Lo hace VODKA; pisa los valores LARP_AMBIENT de vodka.ini
+Fullbright=0
+; sin probar: apaga las luces dinamicas (faroles, autos, interiores). Usar junto con Fullbright
+DisableLocalLights=0
+; sin probar: luz del sol y la luna, con sus destellos y reflejos: 0 = original, 1 = debil, 2 = casi nada
+SunReduction=0
+; sin probar: 1 = quita el velo de luz en el aire. Necesita Fullbright
+DisableAirGlow=0
 
 [RayTracing]
 ; no arma las estructuras de ray tracing y hace que los rayos no golpeen nada:
@@ -210,10 +326,37 @@ DisableRayTracing=1
 [Reflections]
 ; reflejos en pantalla (SSR) y su filtrado
 DisableScreenSpaceReflections=1
+; sin probar: espejos
+DisableMirrors=0
+; sin probar, con riesgo: mapa del entorno que reflejan autos y vidrios. Pueden quedar negros o congelados
+DisableReflectionMap=0
 
 [LOD]
-; distancia de detalle: 0 = original, 1 = 25%, 2 = 10%, 3 = 5%
+; distancia de detalle: 0 = original, 6 = 75%, 5 = 50%, 1 = 25%, 2 = 10%, 3 = 5%, 4 = 2%
 LODReduction=2
+; sin probar: hasta donde se dibuja; mas alla no se ve nada. 0 = original (1500 m por defecto)
+; 1 = 1000 m, 2 = 750 m, 3 = 500 m, 4 = 300 m, 5 = 200 m, 6 = 150 m, 7 = 100 m, 8 = 50 m, 9 = 25 m
+ViewDistanceReduction=0
+; sin probar: distancia de detalle de los vehiculos: 0 = original, 1 = 50%, 2 = 25%, 3 = 10%
+VehicleLODReduction=0
+; sin probar: no dibuja objetos chicos en pantalla: 0 = original, 1 = algunos, 2 = mas
+SmallObjectReduction=0
+; sin probar: 1 = arboles en calidad baja y sin teselado
+TreeReduction=0
+; sin probar: no dibuja arboles / pasto. Las colisiones siguen, y las sombras tambien
+; (se quitan con DisableMainShadows=1)
+DisableTrees=0
+DisableGrass=0
+; sin probar: 1 = teselado (relieve de superficies) en calidad baja
+TessellationReduction=0
+; sin probar: 1 = calcomanias (manchas, grietas, carteles) desaparecen antes
+DecalReduction=0
+
+[Population]
+; sin probar: cantidad de gente y de autos (circulando y estacionados), en porcentaje. 100 = original
+; valores: 75 50 25 10 (otro numero sube al siguiente). Se multiplica con la densidad de VODKA
+CrowdDensity=100
+TrafficDensity=100
 
 [Textures]
 ; recorte de texturas: 0 = original, 1 = baja antes con la distancia,
@@ -253,6 +396,10 @@ DisableLocalExposure=0
 DisablePuddles=0
 DisableWaterFoam=0
 
+[World]
+; sin probar: huellas y marcas en el suelo
+DisableTrails=0
+
 [Characters]
 ; sin probar: 1 = las personas usan siempre su modelo simple, el que el juego usa de lejos
 CharacterReduction=0
@@ -274,6 +421,27 @@ def settings(text):
 
 
 SECTION_OF = {key: section for key, (section, _) in settings(INI).items()}
+
+
+PERCENTAGES = ("RenderScale", "CrowdDensity", "TrafficDensity")    # 100 = original; for the rest, 0
+
+
+def add_missing(text):
+    """`text` plus the keys of INI it lacks, each in its section with its comment and its original value."""
+    have = {key.lower() for key in settings(text)}
+    if text and not text.endswith("\n"):
+        text += "\n"
+    for key, section in reversed(SECTION_OF.items()):
+        if section == "Disk" or key.lower() in have:
+            continue
+        comment = re.search(rf"(?m)((?:^;.*\n)*)^{key}=", INI)[1]
+        header = re.search(rf"(?mi)^[ \t]*\[{section}\].*\n", text)
+        if not header:
+            text += f"\n[{section}]\n"
+        at = header.end() if header else len(text)
+        text = text[:at] + f"{comment}{key}={100 if key in PERCENTAGES else 0}\n" + text[at:]
+    return text
+
 
 # Key names before the sections (all in [OptiSIX]; lod-N and rs-N are handled apart).
 OLD_KEYS = {
@@ -474,7 +642,8 @@ def main(game_dir):
     for key, rva, expect, *_ in PATCHES:
         if exe.get_data(rva, len(expect) // 2).hex() != expect:
             raise SystemExit(f"game_scarlett_master.exe differs at {rva:#x} ({key or 'rpf9'}): nothing changed")
-    for value, at in [*LOD_CONSTS.values(), *SCALE_CONSTS.values(), TEX_CONST]:
+    for value, at in [*LOD_CONSTS.values(), *SCALE_CONSTS.values(), TEX_CONST, *CULL_CONSTS.values(),
+                      *VEHICLE_CONSTS.values(), *DENSITY_CONSTS.values(), *FAR_CONSTS.values(), *SUN_CONSTS.values()]:
         if exe.get_data(at, 4) != struct.pack("<f", value):
             raise SystemExit(f"no {value} constant at {at:#x}: nothing changed")
 
@@ -504,6 +673,10 @@ def main(game_dir):
     elif rename_quality(current) != current:
         ini.write_text(rename_quality(current), encoding="latin-1")
         print("TextureQuality is now TextureReduction (0 original ... 2 lowest), same effect as before")
+    current = ini.read_text(encoding="latin-1")
+    if add_missing(current) != current:
+        ini.write_text(add_missing(current), encoding="latin-1")
+        print("added the new options to the ini, all left as original")
     if "[disk]" not in ini.read_text(encoding="latin-1").lower():
         with ini.open("a", encoding="ascii") as file:
             file.write("\n" + DISK_INI)
